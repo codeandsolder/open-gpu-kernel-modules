@@ -1,0 +1,57 @@
+name: Linux kernel module build
+on:
+  pull_request:
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  build:
+    name: Ubuntu LTS kernel module compilation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install GA kernel headers and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends linux-headers-generic gcc-13 g++-13 make bc bison flex libelf-dev libssl-dev kmod dwarves
+      - uses: codeandsolder/ci-workflows/.github/actions/setup-sccache@a8aced33d59dcddd17d36215c53c8aca5e09c131 # main
+        with:
+          cache-size-mib: 2048
+      - name: Compile and verify kernel modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Select the installed GA headers rather than the runner's Azure kernel.
+          mapfile -t packages < <(apt-cache depends --important linux-headers-generic | awk '$1 == "Depends:" && $2 ~ /^linux-headers-[0-9].*-generic$/ {print $2}')
+          test "${#packages[@]}" -eq 1
+          release="${packages[0]#linux-headers-}"
+          headers="/usr/src/${packages[0]}"
+          test -s "$headers/Module.symvers"
+          test -s "$headers/.config"
+          # The Ubuntu 24.04 GA kernel is built with GCC 13.
+          wrappers="$RUNNER_TEMP/nvidia-compilers"
+          mkdir -p "$wrappers"
+          printf '#!/bin/sh\nexec sccache gcc-13 "$@"\n' > "$wrappers/cc"
+          printf '#!/bin/sh\nexec sccache g++-13 "$@"\n' > "$wrappers/cxx"
+          chmod +x "$wrappers/cc" "$wrappers/cxx"
+          make -j"$(nproc)" modules KERNEL_UNAME="$release" SYSSRC="$headers" SYSOUT="$headers" \
+            CC="$wrappers/cc" CXX="$wrappers/cxx" HOST_CC="$wrappers/cc" \
+            HOSTCC="$wrappers/cc" HOSTCXX="$wrappers/cxx"
+          for name in nvidia nvidia-modeset nvidia-drm nvidia-uvm nvidia-peermem; do
+            module="kernel-open/$name.ko"
+            test -s "$module"
+            vermagic=$(modinfo -F vermagic "$module")
+            printf '%s: %s\n' "$module" "$vermagic"
+            test "${vermagic%% *}" = "$release"
+          done
+      - if: always()
+        uses: codeandsolder/ci-workflows/.github/actions/finalize-sccache@a8aced33d59dcddd17d36215c53c8aca5e09c131 # main
